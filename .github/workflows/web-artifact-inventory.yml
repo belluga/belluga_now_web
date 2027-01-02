@@ -15,6 +15,19 @@ on:
       - stage
       - main
   workflow_dispatch:
+    inputs:
+      web_sha:
+        description: Exact already-published Web commit to replay
+        required: true
+        type: string
+      flutter_run_id:
+        description: Original Flutter publish run ID from Web metadata
+        required: true
+        type: string
+      flutter_run_attempt:
+        description: Original Flutter publish run attempt from Web metadata
+        required: true
+        type: string
 
 concurrency:
   group: web-artifact-integrity-${{ github.event.pull_request.number || github.ref }}
@@ -153,7 +166,8 @@ jobs:
   prove_published_lane:
     name: Prove published Web lane tree
     if: >-
-      github.ref_name == 'stage' || github.ref_name == 'main'
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref_name == 'stage' || github.ref_name == 'main')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -176,6 +190,9 @@ jobs:
           LANE_REF: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
           WEB_SHA: ${{ github.sha }}
+          INPUT_WEB_SHA: ${{ inputs.web_sha || '' }}
+          INPUT_FLUTTER_RUN_ID: ${{ inputs.flutter_run_id || '' }}
+          INPUT_FLUTTER_RUN_ATTEMPT: ${{ inputs.flutter_run_attempt || '' }}
         run: |
           set -euo pipefail
           case "$LANE_REF" in
@@ -183,6 +200,19 @@ jobs:
             *) echo "ERROR: Web integrity proof only accepts protected stage or main refs." >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$WEB_SHA"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ ! "$INPUT_WEB_SHA" =~ ^[0-9a-f]{40}$ || "$INPUT_WEB_SHA" != "$WEB_SHA" ||
+                  ! "$INPUT_FLUTTER_RUN_ID" =~ ^[0-9]+$ ||
+                  ! "$INPUT_FLUTTER_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+              echo "ERROR: replay inputs must pin this protected Web SHA and an exact Flutter run attempt." >&2
+              exit 1
+            fi
+            remote_sha="$(git ls-remote origin "refs/heads/${LANE_REF}" | awk 'NR == 1 {print $1}')"
+            if [[ "$remote_sha" != "$WEB_SHA" ]]; then
+              echo "ERROR: protected Web lane moved after replay target selection." >&2
+              exit 1
+            fi
+          fi
           base_sha=""
           should_verify=true
           if [[ "$EVENT_NAME" == "push" ]]; then
@@ -206,11 +236,17 @@ jobs:
           PROOF_DIR: ${{ runner.temp }}/web-publish-proof
           PROOF_FILE: ${{ runner.temp }}/web-publish-proof/web-publish-proof.json
           INVENTORY_FILE: ${{ runner.temp }}/web-publish-proof/web-build.inventory.json
+          EXPECTED_FLUTTER_RUN_ID: ${{ inputs.flutter_run_id || '' }}
+          EXPECTED_FLUTTER_RUN_ATTEMPT: ${{ inputs.flutter_run_attempt || '' }}
         run: |
           set -euo pipefail
           mkdir -p "$PROOF_DIR"
           args=(--repo-root . --candidate-sha "$GITHUB_SHA" --lane "$LANE" --proof-output "$PROOF_FILE")
           args+=(--inventory-output "$INVENTORY_FILE")
+          if [[ -n "$EXPECTED_FLUTTER_RUN_ID" || -n "$EXPECTED_FLUTTER_RUN_ATTEMPT" ]]; then
+            args+=(--expected-producer-run-id "$EXPECTED_FLUTTER_RUN_ID")
+            args+=(--expected-producer-run-attempt "$EXPECTED_FLUTTER_RUN_ATTEMPT")
+          fi
           if [[ -n "$BASE_SHA" ]]; then args+=(--trusted-base-sha "$BASE_SHA"); fi
           proof_json="$(python3 .github/scripts/verify_web_artifact_inventory.py "${args[@]}")"
           inventory_sha256="$(printf '%s' "$proof_json" | jq -er '.inventory_sha256')"

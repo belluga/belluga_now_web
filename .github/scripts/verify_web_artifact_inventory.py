@@ -152,11 +152,13 @@ def list_run_artifacts(api_base: str, repository: str, run_id: str, token: str) 
 
 def producer_attempt(
     api_base: str, repository: str, run_id: str, run_attempt: int, source_sha: str,
-    lane: str, token: str,
+    lane: str, token: str, *, replay: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     workflow = api_json(github_url(api_base, f"repos/{repository}/actions/workflows/{PRODUCER_WORKFLOW}"), token)
     require(workflow.get("state") == "active", "canonical Flutter publish workflow is not active")
-    run = api_json(github_url(api_base, f"repos/{repository}/actions/runs/{run_id}"), token)
+    run = api_json(github_url(
+        api_base, f"repos/{repository}/actions/runs/{run_id}/attempts/{run_attempt}",
+    ), token)
     require(str(run.get("id")) == run_id, "producer workflow run ID does not match the bundle metadata")
     require(run.get("workflow_id") == workflow.get("id"), "producer run belongs to a different workflow")
     require(run.get("head_sha") == source_sha, "producer run SHA does not match the full bundle source SHA")
@@ -164,7 +166,7 @@ def producer_attempt(
     require(run.get("event") in {"push", "workflow_dispatch"}, "producer event is not authorized to publish")
     require(run.get("status") in {"in_progress", "completed"},
             "producer workflow run is not active or completed")
-    if run.get("status") == "completed":
+    if run.get("status") == "completed" and not replay:
         require(run.get("conclusion") == "success", "producer workflow attempt did not complete successfully")
     require(run.get("run_attempt") == run_attempt, "producer workflow attempt does not match the bundle metadata")
 
@@ -239,6 +241,8 @@ def verify_control_surface(repo_root: Path, base_sha: str, candidate_sha: str) -
 def verify_publish_tree(
     *, repo_root: Path, candidate_sha: str, base_sha: str | None, lane: str,
     producer_repository: str, api_base: str, token: str, inventory_output: Path | None = None,
+    expected_producer_run_id: str | None = None,
+    expected_producer_run_attempt: int | None = None,
 ) -> dict[str, Any]:
     require(lane in {"stage", "main"}, "Web proof lane must be stage or main")
     require(re.fullmatch(r"[0-9a-f]{40}", candidate_sha) is not None,
@@ -268,15 +272,23 @@ def verify_publish_tree(
                 "candidate metadata lacks a producer run ID")
         require(isinstance(run_attempt, int) and run_attempt >= 1,
                 "candidate metadata lacks a positive producer run attempt")
+        if expected_producer_run_id is not None:
+            require(run_id == expected_producer_run_id,
+                    "replay Flutter run ID does not match published Web metadata")
+        if expected_producer_run_attempt is not None:
+            require(run_attempt == expected_producer_run_attempt,
+                    "replay Flutter run attempt does not match published Web metadata")
         require(metadata.get("flutter_git_sha") == source_sha[:7],
                 "candidate short Flutter SHA disagrees with its full producer SHA")
         require(metadata.get("source_branch") == lane, "candidate metadata lane disagrees with the Web lane")
 
         run, artifacts = producer_attempt(
             api_base, producer_repository, run_id, run_attempt, source_sha, lane, token,
+            replay=expected_producer_run_id is not None and expected_producer_run_attempt is not None,
         )
         pair_candidates = [
-            artifact for artifact in artifacts if artifact.get("name") == "web-build-pair-reference"
+            artifact for artifact in artifacts
+            if artifact.get("name") == f"web-build-pair-reference-attempt{run_attempt}"
             and artifact.get("expired") is False
         ]
         references: list[dict[str, Any]] = []
@@ -293,24 +305,28 @@ def verify_publish_tree(
         require(len(references) == 1, "exact producer attempt does not have one matching artifact-pair reference")
         reference = references[0]
         expected_artifacts = {
-            "web-build": reference.get("bundle_artifact"),
-            "web-build-inventory": reference.get("inventory_artifact"),
+            f"web-build-attempt{run_attempt}": reference.get("bundle_artifact"),
+            f"web-build-inventory-attempt{run_attempt}": reference.get("inventory_artifact"),
         }
         selected: dict[str, dict[str, Any]] = {}
         for name, descriptor in expected_artifacts.items():
             require(isinstance(descriptor, dict), f"producer pair reference lacks {name}")
+            require(descriptor.get("name") == name,
+                    f"producer pair reference names the wrong artifact for {name}")
             artifact_id = str(descriptor.get("id", ""))
             matches = [artifact for artifact in artifacts if str(artifact.get("id")) == artifact_id
                        and artifact.get("name") == name and artifact.get("expired") is False]
             require(len(matches) == 1, f"exact producer artifact {name} is unavailable or mismatched")
             selected[name] = matches[0]
 
+        bundle_name = f"web-build-attempt{run_attempt}"
+        inventory_name = f"web-build-inventory-attempt{run_attempt}"
         bundle_archive = artifact_zip(
-            github_url(api_base, f"repos/{producer_repository}/actions/artifacts/{selected['web-build']['id']}/zip"),
+            github_url(api_base, f"repos/{producer_repository}/actions/artifacts/{selected[bundle_name]['id']}/zip"),
             token,
         )
         inventory_archive = artifact_zip(
-            github_url(api_base, f"repos/{producer_repository}/actions/artifacts/{selected['web-build-inventory']['id']}/zip"),
+            github_url(api_base, f"repos/{producer_repository}/actions/artifacts/{selected[inventory_name]['id']}/zip"),
             token,
         )
         bundle_dir = root / "producer-bundle"
@@ -344,8 +360,8 @@ def verify_publish_tree(
                 "run_id": run_id,
                 "run_attempt": run_attempt,
                 "source_sha": source_sha,
-                "bundle_artifact_id": str(selected["web-build"]["id"]),
-                "inventory_artifact_id": str(selected["web-build-inventory"]["id"]),
+                "bundle_artifact_id": str(selected[bundle_name]["id"]),
+                "inventory_artifact_id": str(selected[inventory_name]["id"]),
                 "inventory_sha256": inventory_digest,
             },
         }
@@ -361,8 +377,8 @@ def verify_publish_tree(
             "producer_run_id": run_id,
             "producer_run_attempt": run_attempt,
             "producer_source_sha": source_sha,
-            "bundle_artifact_id": str(selected["web-build"]["id"]),
-            "inventory_artifact_id": str(selected["web-build-inventory"]["id"]),
+            "bundle_artifact_id": str(selected[bundle_name]["id"]),
+            "inventory_artifact_id": str(selected[inventory_name]["id"]),
             "inventory_sha256": inventory_digest,
             "web_workflow_run_id": os.environ.get("GITHUB_RUN_ID", ""),
             "web_workflow_run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
@@ -381,6 +397,8 @@ def main() -> int:
     parser.add_argument("--producer-repository", default="belluga/belluga_now_front")
     parser.add_argument("--proof-output", type=Path)
     parser.add_argument("--inventory-output", type=Path)
+    parser.add_argument("--expected-producer-run-id")
+    parser.add_argument("--expected-producer-run-attempt", type=int)
     args = parser.parse_args()
     token = os.environ.get("FLUTTER_ACTIONS_READ_TOKEN", "")
     if not token:
@@ -397,6 +415,8 @@ def main() -> int:
             api_base=api_base,
             token=token,
             inventory_output=args.inventory_output,
+            expected_producer_run_id=args.expected_producer_run_id,
+            expected_producer_run_attempt=args.expected_producer_run_attempt,
         )
         if args.proof_output:
             args.proof_output.parent.mkdir(parents=True, exist_ok=True)

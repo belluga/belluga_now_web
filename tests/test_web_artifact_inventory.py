@@ -49,14 +49,32 @@ class FakeGithub:
             "303": zip_files({"web-build-pair-reference.json": pair_bytes}),
             "101": bundles["zip"],
             "102": inventories["zip"],
+            "202": zip_files({"web-build-pair-reference.json": pair_bytes}),
+            "203": bundles["zip"],
+            "204": inventories["zip"],
         }
         self.signed_download_authorizations: list[str | None] = []
+        self.requested_paths: list[str] = []
+        self.attempt_run = {
+            "id": 42, "workflow_id": 77, "head_sha": "a" * 40,
+            "head_branch": "stage", "event": "push", "status": "in_progress",
+            "conclusion": None, "run_attempt": 2,
+        }
+        self.artifact_rows = [
+            {"id": 202, "name": "web-build-pair-reference-attempt1", "expired": False},
+            {"id": 203, "name": "web-build-attempt1", "expired": False},
+            {"id": 204, "name": "web-build-inventory-attempt1", "expired": False},
+            {"id": 303, "name": "web-build-pair-reference-attempt2", "expired": False},
+            {"id": 101, "name": "web-build-attempt2", "expired": False},
+            {"id": 102, "name": "web-build-inventory-attempt2", "expired": False},
+        ]
         self.comparator = FLUTTER_INVENTORY_PATH.read_bytes()
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 path = urlsplit(self.path).path
+                owner.requested_paths.append(path)
                 if path.startswith("/signed/"):
                     owner.signed_download_authorizations.append(self.headers.get("Authorization"))
                     artifact_id = path.rsplit("/", 1)[-1]
@@ -71,20 +89,12 @@ class FakeGithub:
                     return
                 if path.endswith("/actions/workflows/web-artifact-publish.yml"):
                     self._json({"id": 77, "state": "active"})
-                elif path.endswith("/actions/runs/42"):
-                    self._json({
-                        "id": 42, "workflow_id": 77, "head_sha": "a" * 40,
-                        "head_branch": "stage", "event": "push", "status": "in_progress",
-                        "conclusion": None, "run_attempt": 2,
-                    })
+                elif path.endswith("/actions/runs/42/attempts/2"):
+                    self._json(owner.attempt_run)
                 elif "/actions/runs/42/attempts/2/jobs" in path:
                     self._json({"jobs": [{"name": "Validate and Build Web", "run_attempt": 2, "conclusion": "success"}]})
                 elif path.endswith("/actions/runs/42/artifacts"):
-                    self._json({"artifacts": [
-                        {"id": 303, "name": "web-build-pair-reference", "expired": False},
-                        {"id": 101, "name": "web-build", "expired": False},
-                        {"id": 102, "name": "web-build-inventory", "expired": False},
-                    ]})
+                    self._json({"artifacts": owner.artifact_rows})
                 elif "/actions/artifacts/" in path and path.endswith("/zip"):
                     artifact_id = path.split("/actions/artifacts/", 1)[1].split("/", 1)[0]
                     self.send_response(302)
@@ -210,6 +220,49 @@ class WebArtifactInventoryTest(unittest.TestCase):
         self.assertEqual("102", proof["inventory_artifact_id"])
         self.assertTrue(self.github.signed_download_authorizations)
         self.assertTrue(all(value is None for value in self.github.signed_download_authorizations))
+        self.assertIn("/repos/belluga/belluga_now_front/actions/runs/42/attempts/2", self.github.requested_paths)
+        self.assertNotIn("/repos/belluga/belluga_now_front/actions/runs/42", self.github.requested_paths)
+
+    def test_replay_inputs_must_match_the_published_attempt(self) -> None:
+        with self.assertRaisesRegex(verifier.VerificationError, "run ID does not match"):
+            verifier.verify_publish_tree(
+                repo_root=self.repo, candidate_sha=self.candidate_sha, base_sha=self.base_sha,
+                lane=self.lane, producer_repository="belluga/belluga_now_front",
+                api_base=self.github.api_base, token="test-token",
+                expected_producer_run_id="43", expected_producer_run_attempt=2,
+            )
+
+    def test_exact_replay_accepts_successful_build_when_later_publish_step_failed(self) -> None:
+        self.github.attempt_run.update(status="completed", conclusion="failure")
+        proof = verifier.verify_publish_tree(
+            repo_root=self.repo, candidate_sha=self.candidate_sha, base_sha=self.base_sha,
+            lane=self.lane, producer_repository="belluga/belluga_now_front",
+            api_base=self.github.api_base, token="test-token",
+            expected_producer_run_id=self.run_id, expected_producer_run_attempt=self.run_attempt,
+        )
+        self.assertEqual(self.run_id, proof["producer_run_id"])
+        self.assertEqual(self.run_attempt, proof["producer_run_attempt"])
+
+    def test_rejects_foreign_event_wrong_sha_branch_and_attempt_metadata(self) -> None:
+        for key, value, message in (
+            ("event", "pull_request", "event is not authorized"),
+            ("head_sha", "f" * 40, "SHA does not match"),
+            ("head_branch", "main", "ref does not match"),
+            ("run_attempt", 1, "attempt does not match"),
+        ):
+            with self.subTest(key=key):
+                original = self.github.attempt_run[key]
+                self.github.attempt_run[key] = value
+                try:
+                    with self.assertRaisesRegex(verifier.VerificationError, message):
+                        self.verify()
+                finally:
+                    self.github.attempt_run[key] = original
+
+    def test_rejects_unavailable_original_attempt_artifact(self) -> None:
+        self.github.artifact_rows = [row for row in self.github.artifact_rows if row["id"] != 102]
+        with self.assertRaisesRegex(verifier.VerificationError, "web-build-inventory-attempt2 is unavailable"):
+            self.verify()
 
     def test_rejects_extra_candidate_file_even_when_metadata_is_unchanged(self) -> None:
         self.write("unexpected.js", b"extra\n")
@@ -277,6 +330,11 @@ class WebArtifactInventoryTest(unittest.TestCase):
         self.assertIn('Notify Docker after proof publication', workflow)
         self.assertIn('"web_sha": "${{ steps.callback.outputs.web_sha }}"', workflow)
         self.assertIn('"web_proof_artifact_id": "${{ steps.callback.outputs.web_proof_artifact_id }}"', workflow)
+        self.assertIn("github.event_name == 'push'", workflow)
+        self.assertIn("github.event_name == 'workflow_dispatch'", workflow)
+        flutter_workflow = (ROOT.parent / "flutter-app/.github/workflows/web-artifact-publish.yml").read_text(encoding="utf-8")
+        self.assertIn("inputs[flutter_run_id]", flutter_workflow)
+        self.assertIn("inputs[flutter_run_attempt]", flutter_workflow)
 
 
 if __name__ == "__main__":
