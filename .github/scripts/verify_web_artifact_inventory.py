@@ -152,7 +152,7 @@ def list_run_artifacts(api_base: str, repository: str, run_id: str, token: str) 
 
 def producer_attempt(
     api_base: str, repository: str, run_id: str, run_attempt: int, source_sha: str,
-    lane: str, token: str, *, replay: bool = False,
+    lane: str, token: str,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     workflow = api_json(github_url(api_base, f"repos/{repository}/actions/workflows/{PRODUCER_WORKFLOW}"), token)
     require(workflow.get("state") == "active", "canonical Flutter publish workflow is not active")
@@ -166,8 +166,6 @@ def producer_attempt(
     require(run.get("event") in {"push", "workflow_dispatch"}, "producer event is not authorized to publish")
     require(run.get("status") in {"in_progress", "completed"},
             "producer workflow run is not active or completed")
-    if run.get("status") == "completed" and not replay:
-        require(run.get("conclusion") == "success", "producer workflow attempt did not complete successfully")
     require(run.get("run_attempt") == run_attempt, "producer workflow attempt does not match the bundle metadata")
 
     jobs = api_json(github_url(
@@ -284,7 +282,6 @@ def verify_publish_tree(
 
         run, artifacts = producer_attempt(
             api_base, producer_repository, run_id, run_attempt, source_sha, lane, token,
-            replay=expected_producer_run_id is not None and expected_producer_run_attempt is not None,
         )
         pair_candidates = [
             artifact for artifact in artifacts

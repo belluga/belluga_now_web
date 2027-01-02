@@ -5,9 +5,11 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import unittest
 import zipfile
@@ -60,6 +62,7 @@ class FakeGithub:
             "head_branch": "stage", "event": "push", "status": "in_progress",
             "conclusion": None, "run_attempt": 2,
         }
+        self.job_rows = [{"name": "Validate and Build Web", "run_attempt": 2, "conclusion": "success"}]
         self.artifact_rows = [
             {"id": 202, "name": "web-build-pair-reference-attempt1", "expired": False},
             {"id": 203, "name": "web-build-attempt1", "expired": False},
@@ -92,7 +95,7 @@ class FakeGithub:
                 elif path.endswith("/actions/runs/42/attempts/2"):
                     self._json(owner.attempt_run)
                 elif "/actions/runs/42/attempts/2/jobs" in path:
-                    self._json({"jobs": [{"name": "Validate and Build Web", "run_attempt": 2, "conclusion": "success"}]})
+                    self._json({"jobs": owner.job_rows})
                 elif path.endswith("/actions/runs/42/artifacts"):
                     self._json({"artifacts": owner.artifact_rows})
                 elif "/actions/artifacts/" in path and path.endswith("/zip"):
@@ -204,12 +207,16 @@ class WebArtifactInventoryTest(unittest.TestCase):
         result = subprocess.run(["git", *args], cwd=self.repo, check=True, text=True, capture_output=True)
         return result.stdout.strip()
 
-    def verify(self, candidate: str | None = None, base: str | None = None) -> dict[str, object]:
+    def verify(
+        self, candidate: str | None = None, base: str | None = None,
+        expected_run_id: str | None = None, expected_run_attempt: int | None = None,
+    ) -> dict[str, object]:
         return verifier.verify_publish_tree(
             repo_root=self.repo, candidate_sha=candidate or self.candidate_sha,
             base_sha=base if base is not None else self.base_sha, lane=self.lane,
             producer_repository="belluga/belluga_now_front", api_base=self.github.api_base,
-            token="test-token",
+            token="test-token", expected_producer_run_id=expected_run_id,
+            expected_producer_run_attempt=expected_run_attempt,
         )
 
     def test_authenticates_attempt_and_verifies_producer_and_candidate_trees(self) -> None:
@@ -232,16 +239,31 @@ class WebArtifactInventoryTest(unittest.TestCase):
                 expected_producer_run_id="43", expected_producer_run_attempt=2,
             )
 
-    def test_exact_replay_accepts_successful_build_when_later_publish_step_failed(self) -> None:
+    def test_generated_pr_protected_push_and_exact_replay_use_successful_build_as_authority(self) -> None:
         self.github.attempt_run.update(status="completed", conclusion="failure")
-        proof = verifier.verify_publish_tree(
-            repo_root=self.repo, candidate_sha=self.candidate_sha, base_sha=self.base_sha,
-            lane=self.lane, producer_repository="belluga/belluga_now_front",
-            api_base=self.github.api_base, token="test-token",
-            expected_producer_run_id=self.run_id, expected_producer_run_attempt=self.run_attempt,
+        for route in ("generated-pr", "protected-push", "exact-replay"):
+            with self.subTest(route=route):
+                expected_run_id = self.run_id if route == "exact-replay" else None
+                expected_run_attempt = self.run_attempt if route == "exact-replay" else None
+                proof = self.verify(expected_run_id=expected_run_id, expected_run_attempt=expected_run_attempt)
+                self.assertEqual(self.run_id, proof["producer_run_id"])
+                self.assertEqual(self.run_attempt, proof["producer_run_attempt"])
+
+    def test_failed_or_unavailable_exact_build_job_blocks_pr_push_and_replay(self) -> None:
+        self.github.attempt_run.update(status="completed", conclusion="failure")
+        build_job_outcomes = (
+            ("failed", [{"name": "Validate and Build Web", "run_attempt": 2, "conclusion": "failure"}]),
+            ("unavailable", []),
+            ("wrong-attempt", [{"name": "Validate and Build Web", "run_attempt": 1, "conclusion": "success"}]),
         )
-        self.assertEqual(self.run_id, proof["producer_run_id"])
-        self.assertEqual(self.run_attempt, proof["producer_run_attempt"])
+        for route in ("generated-pr", "protected-push", "exact-replay"):
+            for outcome, rows in build_job_outcomes:
+                with self.subTest(route=route, outcome=outcome):
+                    self.github.job_rows = rows
+                    expected_run_id = self.run_id if route == "exact-replay" else None
+                    expected_run_attempt = self.run_attempt if route == "exact-replay" else None
+                    with self.assertRaisesRegex(verifier.VerificationError, "exact producer attempt lacks a successful"):
+                        self.verify(expected_run_id=expected_run_id, expected_run_attempt=expected_run_attempt)
 
     def test_rejects_foreign_event_wrong_sha_branch_and_attempt_metadata(self) -> None:
         for key, value, message in (
@@ -318,11 +340,118 @@ class WebArtifactInventoryTest(unittest.TestCase):
         with self.assertRaisesRegex(verifier.VerificationError, "protected workflow"):
             self.verify(base="0" * 40)
 
-    def test_prevents_stale_head_or_divergent_merged_tree_from_promotion(self) -> None:
+    def _merge_step_script(self) -> str:
         workflow = (ROOT / ".github/workflows/web-artifact-inventory.yml").read_text(encoding="utf-8")
-        self.assertIn('gh pr checks "$PR_NUMBER"', workflow)
-        self.assertIn('gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$EXPECTED_HEAD_SHA"', workflow)
-        self.assertIn('actual_head" != "$EXPECTED_HEAD_SHA"', workflow)
+        lines = workflow.splitlines()
+        marker = "      - name: Merge verified head only"
+        start = lines.index(marker)
+        run_line = next(index for index in range(start + 1, len(lines)) if lines[index].lstrip().startswith("run: |"))
+        run_indent = len(lines[run_line]) - len(lines[run_line].lstrip())
+        body_indent = run_indent + 2
+        body: list[str] = []
+        for line in lines[run_line + 1:]:
+            if line and (len(line) - len(line.lstrip())) < body_indent:
+                break
+            body.append(line[body_indent:] if line else "")
+        return textwrap.dedent("\n".join(body))
+
+    def _run_merge_step(self, scenario: str) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        commands_dir = self.root / "fake-bin"
+        commands_dir.mkdir(exist_ok=True)
+        call_log = self.root / f"gh-{scenario}.jsonl"
+        gh_stub = commands_dir / f"gh-{scenario}"
+        gh_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "log = pathlib.Path(os.environ['GH_CALL_LOG'])\n"
+            "with log.open('a', encoding='utf-8') as handle:\n"
+            "    handle.write(json.dumps(args) + '\\n')\n"
+            "if args[:2] == ['pr', 'view']:\n"
+            "    mode = os.environ['GH_SCENARIO']\n"
+            "    count_path = pathlib.Path(os.environ['GH_VIEW_COUNT'])\n"
+            "    count = int(count_path.read_text() if count_path.exists() else '0') + 1\n"
+            "    count_path.write_text(str(count))\n"
+            "    if mode == 'api-error':\n"
+            "        raise SystemExit(17)\n"
+            "    if mode == 'malformed-json':\n"
+            "        print('{not-json')\n"
+            "    elif mode == 'head-move' or (mode == 'late-head-move' and count == 4):\n"
+            "        print(json.dumps({'headRefOid': 'f' * 40, 'statusCheckRollup': []}))\n"
+            "    elif mode == 'failed-check':\n"
+            "        print(json.dumps({'headRefOid': os.environ['EXPECTED_HEAD_SHA'], 'statusCheckRollup': [\n"
+            "            {'__typename': 'CheckRun', 'name': 'Lane Promotion Policy', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}]}))\n"
+            "    elif count == 1:\n"
+            "        print(json.dumps({'headRefOid': os.environ['EXPECTED_HEAD_SHA'], 'statusCheckRollup': None}))\n"
+            "    elif count == 2:\n"
+            "        print(json.dumps({'headRefOid': os.environ['EXPECTED_HEAD_SHA'], 'statusCheckRollup': [\n"
+            "            {'__typename': 'CheckRun', 'name': 'Lane Promotion Policy', 'status': 'IN_PROGRESS', 'conclusion': None},\n"
+            "            {'__typename': 'CheckRun', 'name': 'navigation', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}))\n"
+            "    else:\n"
+            "        print(json.dumps({'headRefOid': os.environ['EXPECTED_HEAD_SHA'], 'statusCheckRollup': [\n"
+            "            {'__typename': 'CheckRun', 'name': 'Lane Promotion Policy', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'},\n"
+            "            {'__typename': 'CheckRun', 'name': 'navigation', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}))\n"
+            "    raise SystemExit(0)\n"
+            "if args[:2] == ['pr', 'merge']:\n"
+            "    raise SystemExit(0)\n"
+            "raise SystemExit('unexpected gh command: ' + repr(args))\n",
+            encoding="utf-8",
+        )
+        gh_stub.chmod(0o755)
+        gh_link = commands_dir / "gh"
+        if gh_link.exists() or gh_link.is_symlink():
+            gh_link.unlink()
+        gh_link.symlink_to(gh_stub.name)
+        sleep_stub = commands_dir / "sleep"
+        sleep_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        sleep_stub.chmod(0o755)
+        result = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", self._merge_step_script()],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+            env={
+                **os.environ,
+                "PATH": f"{commands_dir}:{os.environ['PATH']}",
+                "GH_CALL_LOG": str(call_log),
+                "GH_VIEW_COUNT": str(self.root / f"gh-{scenario}-views"),
+                "GH_SCENARIO": scenario,
+                "GH_TOKEN": "test-token",
+                "GITHUB_REPOSITORY": "belluga/belluga_now_web",
+                "PR_NUMBER": "123",
+                "EXPECTED_HEAD_SHA": "a" * 40,
+            },
+        )
+        calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines()]
+        return result, calls
+
+    def test_prevents_stale_head_or_divergent_merged_tree_from_promotion(self) -> None:
+        result, calls = self._run_merge_step("empty-pending-success")
+        self.assertEqual(0, result.returncode, result.stderr)
+        merge_calls = [call for call in calls if call[:2] == ["pr", "merge"]]
+        self.assertEqual(1, len(merge_calls))
+        self.assertIn("--match-head-commit", merge_calls[0])
+        self.assertEqual("a" * 40, merge_calls[0][-1])
+        view_calls = [call for call in calls if call[:2] == ["pr", "view"]]
+        self.assertEqual(4, len(view_calls))
+        self.assertTrue(all("headRefOid,statusCheckRollup" in call for call in view_calls))
+        self.assertFalse(any(call[:2] == ["pr", "checks"] for call in calls))
+
+        moved_head, moved_calls = self._run_merge_step("late-head-move")
+        self.assertNotEqual(0, moved_head.returncode)
+        self.assertFalse(any(call[:2] == ["pr", "merge"] for call in moved_calls))
+
+        self.write("unexpected-after-merge.js", b"extra post-merge content\n")
+        self.git("add", "unexpected-after-merge.js")
+        self.git("commit", "-qm", "merged tree contains an unapproved file")
+        merged_sha = self.git("rev-parse", "HEAD")
+        with self.assertRaisesRegex(verifier.VerificationError, "extra file: unexpected-after-merge.js"):
+            self.verify(candidate=merged_sha)
+
+    def test_merge_poll_fails_closed_for_failed_checks_head_movement_and_api_errors(self) -> None:
+        for scenario in ("failed-check", "head-move", "late-head-move", "api-error", "malformed-json"):
+            with self.subTest(scenario=scenario):
+                result, calls = self._run_merge_step(scenario)
+                self.assertNotEqual(0, result.returncode)
+                self.assertFalse(any(call[:2] == ["pr", "merge"] for call in calls))
 
     def test_removes_direct_manual_dispatch_and_publishes_only_the_attested_merge_sha(self) -> None:
         self.assertFalse((ROOT / ".github/workflows/dispatch-docker-sync.yml").exists())

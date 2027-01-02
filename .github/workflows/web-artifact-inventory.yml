@@ -133,20 +133,30 @@ jobs:
           deadline=$((SECONDS + 1200))
           checks_complete=false
           while (( SECONDS < deadline )); do
-            actual_head="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq '.headRefOid')"
+            pr_status="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid,statusCheckRollup)"
+            actual_head="$(jq -er '.headRefOid' <<<"$pr_status")"
             if [[ "$actual_head" != "$EXPECTED_HEAD_SHA" ]]; then
               echo "ERROR: generated PR head changed while waiting for lane/navigation checks." >&2
               exit 1
             fi
-            checks="$(gh pr checks "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json name,state)"
-            lane_state="$(jq -r '[.[] | select(.name == "Lane Promotion Policy" or (.name | endswith("/ Lane Promotion Policy"))) | .state] | last // empty' <<<"$checks")"
-            navigation_state="$(jq -r '[.[] | select(.name == "navigation" or (.name | endswith("/ navigation"))) | .state] | last // empty' <<<"$checks")"
+            check_states="$(jq -r '
+              def check_state($name):
+                ([ .statusCheckRollup[]?
+                   | select(.name? == $name or ((.name? // "") | endswith("/ " + $name)))
+                   | if .status == "COMPLETED" then (.conclusion // "__MISSING__")
+                     else (.status // "__MISSING__") end
+                 ] | last // "__MISSING__");
+              [check_state("Lane Promotion Policy"), check_state("navigation")] | @tsv
+            ' <<<"$pr_status")"
+            IFS=$'\t' read -r lane_state navigation_state <<<"$check_states"
             if [[ "$lane_state" == SUCCESS && "$navigation_state" == SUCCESS ]]; then
               checks_complete=true
               break
             fi
             if [[ "$lane_state" == FAILURE || "$lane_state" == ERROR || "$lane_state" == CANCELLED ||
-                  "$navigation_state" == FAILURE || "$navigation_state" == ERROR || "$navigation_state" == CANCELLED ]]; then
+                  "$lane_state" == TIMED_OUT || "$lane_state" == STARTUP_FAILURE || "$lane_state" == ACTION_REQUIRED || "$lane_state" == STALE ||
+                  "$navigation_state" == FAILURE || "$navigation_state" == ERROR || "$navigation_state" == CANCELLED ||
+                  "$navigation_state" == TIMED_OUT || "$navigation_state" == STARTUP_FAILURE || "$navigation_state" == ACTION_REQUIRED || "$navigation_state" == STALE ]]; then
               echo "ERROR: existing Web lane/navigation checks failed for the verified PR head." >&2
               exit 1
             fi
@@ -156,7 +166,8 @@ jobs:
             echo "ERROR: timed out waiting for lane-policy and navigation checks on the verified Web head." >&2
             exit 1
           fi
-          actual_head="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq '.headRefOid')"
+          final_pr_status="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid,statusCheckRollup)"
+          actual_head="$(jq -er '.headRefOid' <<<"$final_pr_status")"
           if [[ "$actual_head" != "$EXPECTED_HEAD_SHA" ]]; then
             echo "ERROR: generated PR head changed after inventory verification." >&2
             exit 1
